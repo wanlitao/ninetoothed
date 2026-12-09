@@ -774,15 +774,19 @@ def _nt_cast_like(value, reference):
 """
 
 
+# `or` must not be used here: Triton 3.2 lowers boolean operators through
+# `logical_or`, which is unsupported for the Python `bool` produced by dtype
+# comparisons, so each dtype must be tested in its own statement.
 _EXP_INPUT = """
 
 @triton.jit
 def _nt_exp_input(value):
     tensor_value = _nt_cast_like(value, value)
-    if tensor_value.dtype == tl.float16 or tensor_value.dtype == tl.bfloat16:
+    if tensor_value.dtype == tl.float16:
         return tensor_value.to(tl.float32)
-    else:
-        return tensor_value
+    if tensor_value.dtype == tl.bfloat16:
+        return tensor_value.to(tl.float32)
+    return tensor_value
 """
 
 
