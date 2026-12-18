@@ -464,6 +464,35 @@ class _RuntimeValueContract:
             item
         ) == _runtime_literal_key(self.scalar_value[1])
 
+    def matches_rebind(self, value) -> bool:
+        if not self.is_tensor:
+            return type(value) is self.value_type and _runtime_literal_key(
+                value
+            ) == _runtime_literal_key(self.value)
+
+        if type(value) is not self.value_type:
+            return False
+
+        shape = getattr(value, "shape", None)
+        current_state = (
+            tuple(shape) if shape is not None else None,
+            value.stride() if self.stride_callable else None,
+            getattr(value, "dtype", None),
+            getattr(value, "device", None),
+        )
+
+        if current_state != self.tensor_state[:4]:
+            return False
+
+        if self.scalar_value is None:
+            return True
+
+        item = value.item()
+
+        return type(item) is self.scalar_value[0] and _runtime_literal_key(
+            item
+        ) == _runtime_literal_key(self.scalar_value[1])
+
 
 @dataclass(frozen=True, kw_only=True)
 class _VerifiedRuntimeCall:
@@ -610,6 +639,22 @@ class _VerifiedRuntimeCall:
                 identity_verified=identity_verified,
             ):
                 return False
+        return True
+
+    def matches_rebind(self, args, kwargs) -> bool:
+        if len(args) != len(self.positional) or len(kwargs) != len(self.keywords):
+            return False
+
+        for contract, value in zip(self.positional, args):
+            if not contract.matches_rebind(value):
+                return False
+
+        for (name, value), (expected_name, contract) in zip(
+            kwargs.items(), self.keywords
+        ):
+            if name != expected_name or not contract.matches_rebind(value):
+                return False
+
         return True
 
 
@@ -875,6 +920,7 @@ class _PreparedRuntimeLaunch:
     invoker: Callable[[Any, tuple, dict], Any]
     invocation_plan: Callable[[tuple, tuple, dict], Any] | None = None
     cache_token: object | None = None
+    rebind_validator: Callable[[tuple, dict], None] | None = None
 
     @property
     def cacheable(self) -> bool:
@@ -883,6 +929,19 @@ class _PreparedRuntimeLaunch:
             and self.owner_refs is not None
             and (self.empty or self.binding_plan is not None)
         )
+
+    @property
+    def rebindable(self) -> bool:
+        if not self.cacheable:
+            return False
+
+        if self.binding_plan is not None and self.binding_plan.jagged_owners:
+            return False
+
+        return self.empty or bool(getattr(self.invocation_plan, "rebindable", False))
+
+    def matches_rebind(self, args, kwargs) -> bool:
+        return self.rebindable and self.guard.matches_rebind(args, kwargs)
 
     def matches(self, args, kwargs, *, identity_verified=False, call_key=None):
         if not self.guard.matches(
@@ -973,10 +1032,18 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
+def _remember_rebindable_runtime_launch(rebindable_calls, entry):
+    if len(rebindable_calls) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
+        rebindable_calls.pop(next(iter(rebindable_calls)))
+
+    rebindable_calls[object()] = entry
+
+
 def _verified_runtime_launch(launch):
     active_identity = None
     active = None
     prepared_calls = {}
+    rebindable_calls = {}
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -995,6 +1062,9 @@ def _verified_runtime_launch(launch):
         active = prepared
 
     def remember(identity, prepared):
+        if getattr(prepared, "rebindable", False):
+            _remember_rebindable_runtime_launch(rebindable_calls, prepared)
+
         token = object()
 
         def collected(_reference):
@@ -1051,6 +1121,17 @@ def _verified_runtime_launch(launch):
             activate(identity, cached)
 
             return cached.invoker(cached, args, kwargs)
+
+        for rebound in reversed(tuple(rebindable_calls.values())):
+            if not rebound.matches_rebind(args, kwargs):
+                continue
+
+            validate_rebind = rebound.rebind_validator
+
+            if validate_rebind is not None:
+                validate_rebind(args, kwargs)
+
+            return rebound.invoker(rebound, args, kwargs)
 
         prepared = launch._ninetoothed_prepare(args, kwargs)
         cached_prepared = remember(
@@ -1118,6 +1199,11 @@ def _runtime_wrapper(
 ):
     overrides = dict(binding_overrides or {})
 
+    def revalidate_bindings(args, kwargs):
+        public = dict(zip(abi.public_args[: len(args)], args))
+        public.update(kwargs)
+        validate_bindings(public | overrides)
+
     def prepare(args, kwargs, *, public=None):
         if public is None:
             public = _public_values(
@@ -1140,6 +1226,9 @@ def _runtime_wrapper(
                 owner_refs=_runtime_owner_refs(args, kwargs),
                 empty=True,
                 invoker=invoke,
+                rebind_validator=(
+                    revalidate_bindings if validate_bindings is not None else None
+                ),
             )
 
         values, _keepalive = _bound_values(abi, bound_public, scalar_mode="value")
@@ -1188,6 +1277,9 @@ def _runtime_wrapper(
             empty=False,
             invocation_plan=invocation_plan,
             invoker=invoke,
+            rebind_validator=(
+                revalidate_bindings if validate_bindings is not None else None
+            ),
         )
 
     def invoke(prepared, args, kwargs):

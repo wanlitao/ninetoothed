@@ -302,6 +302,10 @@ def _triton_prepare_invocation(function, kernel):
         call: object
         requires_values: bool
 
+        @property
+        def rebindable(self) -> bool:
+            return not self.requires_values
+
         def __call__(self, values, args, kwargs):
             if self.requires_values:
                 self.call.invoke(values, args, kwargs)
@@ -502,6 +506,7 @@ def _tuned_runtime_launch(
         _empty_launch,
         _first_output,
         _public_values,
+        _remember_rebindable_runtime_launch,
         _remember_verified_runtime_call,
         _runtime_call_identity,
     )
@@ -509,6 +514,7 @@ def _tuned_runtime_launch(
     active_identity = None
     active = None
     prepared_calls = {}
+    rebindable_calls = {}
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -531,6 +537,12 @@ def _tuned_runtime_launch(
         handle._selected_tuning_candidate = candidates_by_launch[selected]
 
     def remember(identity, selection_key, selected, prepared):
+        if getattr(prepared, "rebindable", False):
+            _remember_rebindable_runtime_launch(
+                rebindable_calls,
+                (selection_key, selected, prepared),
+            )
+
         token = object()
 
         def collected(_reference):
@@ -584,6 +596,38 @@ def _tuned_runtime_launch(
             activate(identity, cached)
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+
+        candidates = [
+            entry
+            for entry in reversed(tuple(rebindable_calls.values()))
+            if entry[2].matches_rebind(args, kwargs)
+        ]
+
+        if candidates:
+            public = dict(zip(compilation.launch_abi.public_args, args))
+            public.update(kwargs)
+            alias_signature = _runtime_alias_signature(
+                compilation.launch_abi,
+                public,
+            )
+
+            for selection_key, selected, prepared in candidates:
+                if selection_key[1] != alias_signature:
+                    continue
+
+                validate_rebind = prepared.rebind_validator
+
+                if validate_rebind is not None:
+                    validate_rebind(args, kwargs)
+
+                result = selected._ninetoothed_invoke_prepared(
+                    prepared,
+                    args,
+                    kwargs,
+                )
+                record(selected)
+
+                return result
 
         public = _public_values(
             compilation.launch_abi,

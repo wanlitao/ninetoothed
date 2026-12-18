@@ -774,7 +774,7 @@ def _nt_cast_like(value, reference):
 """
 
 
-# `or` must not be used here: Triton 3.2 lowers boolean operators through
+# Do not use `or` here: Triton 3.2 lowers boolean operators through
 # `logical_or`, which is unsupported for the Python `bool` produced by dtype
 # comparisons, so each dtype must be tested in its own statement.
 _EXP_INPUT = """
