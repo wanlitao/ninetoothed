@@ -177,6 +177,42 @@ def build_layout_transfer_validator(metadata, abi):
     return validate
 
 
+def build_layout_transfer_overlap_validator(metadata, abi):
+    """Build a validator for layout-transfer storage overlap only."""
+
+    transfer = dict(metadata.get("layout_transfer", {}))
+
+    if not transfer:
+        return None
+
+    bindings = {binding.name: binding for binding in abi.kernel_args}
+
+    try:
+        source_binding = bindings[str(transfer["source_binding"])]
+        destination_binding = bindings[str(transfer["destination_binding"])]
+    except KeyError as exc:
+        raise ValueError(
+            f"Serialized layout transfer references unknown binding `{exc.args[0]}`."
+        ) from exc
+
+    from ninetoothed.compiler.runtime import _binding_value
+
+    def validate(public):
+        source = _binding_value(source_binding, public)
+        destination = _binding_value(destination_binding, public)
+
+        if source is destination or memory_spans_overlap(
+            tensor_memory_span(source),
+            tensor_memory_span(destination),
+        ):
+            raise ValueError(
+                "Layout transfer requires non-overlapping source and destination "
+                "storage."
+            )
+
+    return validate
+
+
 def _tensor_has_non_overlapping_strides(value):
     try:
         shape = tuple(int(size) for size in value.shape)

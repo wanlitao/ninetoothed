@@ -27,6 +27,7 @@ from ninetoothed.compiler.cache import (
     write_source,
 )
 from ninetoothed.compiler.layout_runtime import (
+    build_layout_transfer_overlap_validator,
     build_layout_transfer_validator,
     memory_spans_overlap,
     tensor_memory_span,
@@ -154,8 +155,16 @@ def _materialize(compilation):
     kernel = getattr(module, f"{artifact.kernel_name}_kernel", None)
     candidates = tuple(compilation.launch_plan.tuning_candidates)
     validate_bindings = _runtime_binding_validator(compilation)
+    validate_dynamic = _runtime_dynamic_validator(compilation)
     candidate_launches = tuple(
-        _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
+        _candidate_launch(
+            compilation,
+            launch,
+            kernel,
+            candidate,
+            validate_bindings,
+            validate_dynamic,
+        )
         for candidate in candidates
     )
     tuner = None
@@ -186,6 +195,7 @@ def _materialize(compilation):
                 device_types=runtime_device_types(compilation),
                 prepare_invocation=_triton_prepare_invocation(launch, kernel),
                 validate_bindings=validate_bindings,
+                validate_dynamic=validate_dynamic,
             )
         )
 
@@ -206,7 +216,14 @@ def _materialize(compilation):
     return handle
 
 
-def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
+def _candidate_launch(
+    compilation,
+    launch,
+    kernel,
+    candidate,
+    validate_bindings,
+    validate_dynamic=None,
+):
     from ninetoothed.compiler.runtime import _runtime_wrapper
 
     bindings = {binding.name: binding for binding in compilation.launch_abi.kernel_args}
@@ -233,6 +250,7 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         binding_overrides=meta_values,
         prepare_invocation=_triton_prepare_invocation(function, kernel),
         validate_bindings=validate_bindings,
+        validate_dynamic=validate_dynamic,
     )
 
 
@@ -426,28 +444,24 @@ def _triton_prepare_invocation(function, kernel):
     return prepare
 
 
-def _runtime_alias_signature(abi, public):
-    from ninetoothed.compiler.runtime import _binding_value
+_MISSING_RUNTIME_VALUE = object()
 
+
+def _runtime_alias_probes(abi):
     output_names = set(abi.outputs)
-    physical_tensors = {}
-    aliases = []
+    public_positions = {
+        name: index for index, name in enumerate(abi.public_args)
+    }
+    physical_probes = {}
 
     for binding in abi.kernel_args:
-        if binding.source not in public or binding.kind not in {
+        if binding.source is None or binding.kind not in {
             "tensor",
             "scalar",
             "constexpr",
             "jagged_values",
             "jagged_offsets",
         }:
-            continue
-
-        value = _binding_value(binding, public)
-
-        if binding.kind in {"scalar", "constexpr"} and not all(
-            hasattr(value, attribute) for attribute in ("data_ptr", "shape", "stride")
-        ):
             continue
 
         identity = (binding.source, binding.kind)
@@ -458,31 +472,49 @@ def _runtime_alias_signature(abi, public):
             if binding.source in output_names
             else "read"
         )
-        previous = physical_tensors.get(identity)
+        previous = physical_probes.get(identity)
 
         if previous is not None and previous[2] != access:
             access = "read_write"
 
-        physical_tensors[identity] = (
+        physical_probes[identity] = (
             *identity,
             access,
-            value,
-            tensor_memory_span(value),
+            binding,
+            public_positions.get(binding.source),
         )
 
-    writers = tuple(
-        tensor
-        for tensor in physical_tensors.values()
-        if tensor[2] in {"write", "read_write"}
-    )
-    readers = tuple(
-        tensor
-        for tensor in physical_tensors.values()
-        if tensor[2] in {"read", "read_write"}
-    )
+    return tuple(physical_probes.values())
 
-    for writer_name, writer_kind, _access, writer, writer_span in writers:
-        for reader_name, reader_kind, _access, reader, reader_span in readers:
+
+def _runtime_alias_signature_from_lookup(probes, lookup):
+    writers = []
+    readers = []
+
+    for source, kind, access, binding, position in probes:
+        value = lookup(binding, source, position)
+
+        if value is _MISSING_RUNTIME_VALUE:
+            continue
+
+        if kind in {"scalar", "constexpr"} and not all(
+            hasattr(value, attribute) for attribute in ("data_ptr", "shape", "stride")
+        ):
+            continue
+
+        span = tensor_memory_span(value)
+        entry = (source, kind, value, span)
+
+        if access in {"write", "read_write"}:
+            writers.append(entry)
+
+        if access in {"read", "read_write"}:
+            readers.append(entry)
+
+    aliases = []
+
+    for writer_name, writer_kind, writer, writer_span in writers:
+        for reader_name, reader_kind, reader, reader_span in readers:
             overlaps = writer is reader
 
             if not overlaps:
@@ -492,6 +524,40 @@ def _runtime_alias_signature(abi, public):
                 aliases.append((writer_name, writer_kind, reader_name, reader_kind))
 
     return tuple(aliases)
+
+
+def _runtime_alias_signature_from_probes(probes, args, kwargs):
+    from ninetoothed.compiler.runtime import _binding_value
+
+    def lookup(binding, source, position):
+        if position is not None and position < len(args):
+            value = args[position]
+        elif source in kwargs:
+            value = kwargs[source]
+        else:
+            return _MISSING_RUNTIME_VALUE
+
+        if binding.kind.startswith("jagged_"):
+            return _binding_value(binding, {source: value})
+
+        return value
+
+    return _runtime_alias_signature_from_lookup(probes, lookup)
+
+
+def _runtime_alias_signature(abi, public):
+    from ninetoothed.compiler.runtime import _binding_value
+
+    def lookup(binding, source, _position):
+        if source not in public:
+            return _MISSING_RUNTIME_VALUE
+
+        return _binding_value(binding, public)
+
+    return _runtime_alias_signature_from_lookup(
+        _runtime_alias_probes(abi),
+        lookup,
+    )
 
 
 def _tuned_runtime_launch(
@@ -506,15 +572,18 @@ def _tuned_runtime_launch(
         _empty_launch,
         _first_output,
         _public_values,
-        _remember_rebindable_runtime_launch,
+        _remember_signature_runtime_plan,
         _remember_verified_runtime_call,
         _runtime_call_identity,
+        _RuntimeSignatureTemplate,
     )
 
     active_identity = None
     active = None
     prepared_calls = {}
-    rebindable_calls = {}
+    signature_calls = {}
+    signature_template = _RuntimeSignatureTemplate.from_abi(compilation.launch_abi)
+    alias_probes = _runtime_alias_probes(compilation.launch_abi)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -531,18 +600,18 @@ def _tuned_runtime_launch(
         nonlocal active, active_identity
         active_identity = identity
         active = entry
-        record(entry[1])
+        record_selected(entry[1])
 
     def record(selected):
         handle._selected_tuning_candidate = candidates_by_launch[selected]
 
-    def remember(identity, selection_key, selected, prepared):
-        if getattr(prepared, "rebindable", False):
-            _remember_rebindable_runtime_launch(
-                rebindable_calls,
-                (selection_key, selected, prepared),
-            )
+    def record_selected(selected):
+        candidate = candidates_by_launch[selected]
 
+        if handle._selected_tuning_candidate is not candidate:
+            handle._selected_tuning_candidate = candidate
+
+    def remember(identity, selection_key, selected, prepared, signature=None):
         token = object()
 
         def collected(_reference):
@@ -554,14 +623,34 @@ def _tuned_runtime_launch(
             return None
 
         entry = (selection_key, selected, prepared)
+
+        if getattr(prepared, "rebindable", False) and signature is not None:
+            _remember_signature_runtime_plan(
+                signature_calls,
+                signature,
+                entry,
+            )
+
         _remember_verified_runtime_call(prepared_calls, identity, entry)
         activate(identity, entry)
 
         return prepared
 
-    def remember_best_effort(identity, selection_key, selected, prepared):
+    def remember_best_effort(
+        identity,
+        selection_key,
+        selected,
+        prepared,
+        signature=None,
+    ):
         try:
-            return remember(identity, selection_key, selected, prepared)
+            return remember(
+                identity,
+                selection_key,
+                selected,
+                prepared,
+                signature,
+            )
         except TypeError:
             return None
 
@@ -597,37 +686,32 @@ def _tuned_runtime_launch(
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
 
-        candidates = [
-            entry
-            for entry in reversed(tuple(rebindable_calls.values()))
-            if entry[2].matches_rebind(args, kwargs)
-        ]
+        signature = signature_template.signature(args, kwargs)
 
-        if candidates:
-            public = dict(zip(compilation.launch_abi.public_args, args))
-            public.update(kwargs)
-            alias_signature = _runtime_alias_signature(
-                compilation.launch_abi,
-                public,
-            )
+        if signature is not None:
+            entry = signature_calls.get(signature)
 
-            for selection_key, selected, prepared in candidates:
-                if selection_key[1] != alias_signature:
-                    continue
-
-                validate_rebind = prepared.rebind_validator
-
-                if validate_rebind is not None:
-                    validate_rebind(args, kwargs)
-
-                result = selected._ninetoothed_invoke_prepared(
-                    prepared,
+            if entry is not None:
+                selection_key, selected, prepared = entry
+                alias_signature = _runtime_alias_signature_from_probes(
+                    alias_probes,
                     args,
                     kwargs,
                 )
-                record(selected)
 
-                return result
+                if selection_key[1] == alias_signature:
+                    validate_rebind = prepared.rebind_validator
+
+                    if validate_rebind is not None:
+                        validate_rebind(args, kwargs)
+
+                    record_selected(selected)
+
+                    return selected._ninetoothed_invoke_prepared(
+                        prepared,
+                        args,
+                        kwargs,
+                    )
 
         public = _public_values(
             compilation.launch_abi,
@@ -680,6 +764,7 @@ def _tuned_runtime_launch(
                     selection_key,
                     selected,
                     prepared,
+                    signature,
                 )
 
             record(selected)
@@ -696,7 +781,13 @@ def _tuned_runtime_launch(
             except Exception:  # noqa: BLE001
                 return result
 
-            remember_best_effort(identity, selection_key, selected, prepared)
+            remember_best_effort(
+                identity,
+                selection_key,
+                selected,
+                prepared,
+                signature,
+            )
 
             return result
 
@@ -714,7 +805,13 @@ def _tuned_runtime_launch(
             kwargs,
         )
         record(selected)
-        remember_best_effort(identity, selection_key, selected, prepared)
+        remember_best_effort(
+            identity,
+            selection_key,
+            selected,
+            prepared,
+            signature,
+        )
 
         return result
 
@@ -787,6 +884,13 @@ def _runtime_binding_validator(compilation):
             validator(public)
 
     return validate
+
+
+def _runtime_dynamic_validator(compilation):
+    return build_layout_transfer_overlap_validator(
+        getattr(compilation.artifact, "metadata", {}),
+        compilation.launch_abi,
+    )
 
 
 def _runtime_vector_validator(compilation):

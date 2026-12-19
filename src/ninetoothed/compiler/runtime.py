@@ -357,6 +357,102 @@ def _runtime_literal_key(value):
     return value
 
 
+def _runtime_value_metadata_digest(value, *, compare_scalar_tensor=False):
+    shape = getattr(value, "shape", None)
+
+    if shape is None or not hasattr(value, "dtype"):
+        if not _is_cacheable_runtime_literal(value):
+            return None
+
+        try:
+            digest = (False, type(value), _runtime_literal_key(value))
+            hash(digest)
+        except (TypeError, ValueError):
+            return None
+
+        return digest
+
+    try:
+        shape = tuple(shape)
+        stride = getattr(value, "stride", None)
+        stride_value = tuple(stride()) if callable(stride) else None
+        scalar_digest = None
+
+        if compare_scalar_tensor and not shape:
+            item = value.item()
+            scalar_digest = (type(item), _runtime_literal_key(item))
+
+        digest = (
+            True,
+            type(value),
+            shape,
+            stride_value,
+            getattr(value, "dtype", None),
+            getattr(value, "device", None),
+            scalar_digest,
+        )
+        hash(digest)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+    return digest
+
+
+class _RuntimeSignatureTemplate:
+    """Build metadata signatures independently of tensor object identities."""
+
+    __slots__ = ("public_args", "scalar_sources")
+
+    def __init__(self, public_args, scalar_sources):
+        self.public_args = tuple(public_args)
+        self.scalar_sources = frozenset(
+            source for source in scalar_sources if source is not None
+        )
+
+    @classmethod
+    def from_abi(cls, abi):
+        return cls(
+            abi.public_args,
+            {
+                binding.source
+                for binding in abi.kernel_args
+                if binding.kind in {"scalar", "constexpr", "meta"}
+            },
+        )
+
+    def signature(self, args, kwargs):
+        if len(args) > len(self.public_args):
+            return None
+
+        positional = []
+
+        for name, value in zip(self.public_args[: len(args)], args):
+            digest = _runtime_value_metadata_digest(
+                value,
+                compare_scalar_tensor=name in self.scalar_sources,
+            )
+
+            if digest is None:
+                return None
+
+            positional.append(digest)
+
+        keywords = []
+
+        for name, value in kwargs.items():
+            digest = _runtime_value_metadata_digest(
+                value,
+                compare_scalar_tensor=name in self.scalar_sources,
+            )
+
+            if digest is None:
+                return None
+
+            keywords.append((name, digest))
+
+        return (len(positional), tuple(positional), tuple(keywords))
+
+
 @dataclass(frozen=True, kw_only=True)
 class _RuntimeValueContract:
     is_tensor: bool
@@ -464,34 +560,57 @@ class _RuntimeValueContract:
             item
         ) == _runtime_literal_key(self.scalar_value[1])
 
-    def matches_rebind(self, value) -> bool:
+    def metadata_digest(self):
         if not self.is_tensor:
-            return type(value) is self.value_type and _runtime_literal_key(
-                value
-            ) == _runtime_literal_key(self.value)
+            if not _is_cacheable_runtime_literal(self.value):
+                return None
 
-        if type(value) is not self.value_type:
-            return False
+            try:
+                digest = (False, self.value_type, _runtime_literal_key(self.value))
+                hash(digest)
+            except (TypeError, ValueError):
+                return None
 
-        shape = getattr(value, "shape", None)
-        current_state = (
-            tuple(shape) if shape is not None else None,
-            value.stride() if self.stride_callable else None,
-            getattr(value, "dtype", None),
-            getattr(value, "device", None),
+            return digest
+
+        scalar_digest = None
+
+        if self.scalar_value is not None:
+            scalar_digest = (
+                self.scalar_value[0],
+                _runtime_literal_key(self.scalar_value[1]),
+            )
+
+        digest = (
+            True,
+            self.value_type,
+            self.shape,
+            self.stride if self.stride_callable else None,
+            self.dtype,
+            self.device,
+            scalar_digest,
         )
 
-        if current_state != self.tensor_state[:4]:
+        try:
+            hash(digest)
+        except (TypeError, ValueError):
+            return None
+
+        return digest
+
+    def matches_rebind(self, value) -> bool:
+        expected = self.metadata_digest()
+
+        if expected is None:
             return False
 
-        if self.scalar_value is None:
-            return True
-
-        item = value.item()
-
-        return type(item) is self.scalar_value[0] and _runtime_literal_key(
-            item
-        ) == _runtime_literal_key(self.scalar_value[1])
+        return (
+            _runtime_value_metadata_digest(
+                value,
+                compare_scalar_tensor=self.scalar_value is not None,
+            )
+            == expected
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -656,6 +775,48 @@ class _VerifiedRuntimeCall:
                 return False
 
         return True
+
+    def signature(self, args, kwargs):
+        if len(args) != len(self.positional) or len(kwargs) != len(self.keywords):
+            return None
+
+        positional = []
+
+        for contract, value in zip(self.positional, args):
+            digest = _runtime_value_metadata_digest(
+                value,
+                compare_scalar_tensor=contract.scalar_value is not None,
+            )
+
+            if digest is None:
+                return None
+
+            positional.append(digest)
+
+        keywords = []
+
+        for (name, value), (expected_name, contract) in zip(
+            kwargs.items(), self.keywords
+        ):
+            if name != expected_name:
+                return None
+
+            digest = _runtime_value_metadata_digest(
+                value,
+                compare_scalar_tensor=contract.scalar_value is not None,
+            )
+
+            if digest is None:
+                return None
+
+            keywords.append((name, digest))
+
+        return (len(positional), tuple(positional), tuple(keywords))
+
+    def matches_signature(self, args, kwargs, signature) -> bool:
+        return (
+            signature is not None and self.signature(args, kwargs) == signature
+        )
 
 
 def _jagged_tensor_state(value):
@@ -960,6 +1121,7 @@ class _PreparedRuntimeLaunch:
 
 
 _VERIFIED_RUNTIME_CALL_CACHE_SIZE = 8
+_RUNTIME_SIGNATURE_CACHE_SIZE = 8
 
 
 def _runtime_call_identity(args, kwargs):
@@ -1039,11 +1201,22 @@ def _remember_rebindable_runtime_launch(rebindable_calls, entry):
     rebindable_calls[object()] = entry
 
 
+def _remember_signature_runtime_plan(signature_calls, signature, entry):
+    signature_calls.pop(signature, None)
+
+    if len(signature_calls) >= _RUNTIME_SIGNATURE_CACHE_SIZE:
+        signature_calls.pop(next(iter(signature_calls)))
+
+    signature_calls[signature] = entry
+
+
 def _verified_runtime_launch(launch):
     active_identity = None
     active = None
     prepared_calls = {}
     rebindable_calls = {}
+    signature_calls = {}
+    signature_template = getattr(launch, "_ninetoothed_signature_template", None)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1061,9 +1234,16 @@ def _verified_runtime_launch(launch):
         active_identity = identity
         active = prepared
 
-    def remember(identity, prepared):
+    def remember(identity, prepared, signature=None):
         if getattr(prepared, "rebindable", False):
-            _remember_rebindable_runtime_launch(rebindable_calls, prepared)
+            if signature is not None:
+                _remember_signature_runtime_plan(
+                    signature_calls,
+                    signature,
+                    prepared,
+                )
+            elif signature_template is None:
+                _remember_rebindable_runtime_launch(rebindable_calls, prepared)
 
         token = object()
 
@@ -1122,16 +1302,32 @@ def _verified_runtime_launch(launch):
 
             return cached.invoker(cached, args, kwargs)
 
-        for rebound in reversed(tuple(rebindable_calls.values())):
-            if not rebound.matches_rebind(args, kwargs):
-                continue
+        signature = None
 
-            validate_rebind = rebound.rebind_validator
+        if signature_template is not None:
+            signature = signature_template.signature(args, kwargs)
 
-            if validate_rebind is not None:
-                validate_rebind(args, kwargs)
+            if signature is not None:
+                rebound = signature_calls.get(signature)
 
-            return rebound.invoker(rebound, args, kwargs)
+                if rebound is not None:
+                    validate_rebind = rebound.rebind_validator
+
+                    if validate_rebind is not None:
+                        validate_rebind(args, kwargs)
+
+                    return rebound.invoker(rebound, args, kwargs)
+        else:
+            for rebound in reversed(tuple(rebindable_calls.values())):
+                if not rebound.matches_rebind(args, kwargs):
+                    continue
+
+                validate_rebind = rebound.rebind_validator
+
+                if validate_rebind is not None:
+                    validate_rebind(args, kwargs)
+
+                return rebound.invoker(rebound, args, kwargs)
 
         prepared = launch._ninetoothed_prepare(args, kwargs)
         cached_prepared = remember(
@@ -1139,6 +1335,7 @@ def _verified_runtime_launch(launch):
             if prepared.guard.two_tensor_state is not None
             else identity,
             prepared,
+            signature,
         )
 
         return prepared.invoker(
@@ -1196,13 +1393,23 @@ def _runtime_wrapper(
     binding_overrides=None,
     prepare_invocation=None,
     validate_bindings=None,
+    validate_dynamic=None,
 ):
     overrides = dict(binding_overrides or {})
 
-    def revalidate_bindings(args, kwargs):
-        public = dict(zip(abi.public_args[: len(args)], args))
-        public.update(kwargs)
-        validate_bindings(public | overrides)
+    validator = (
+        validate_dynamic if validate_dynamic is not None else validate_bindings
+    )
+
+    if validator is not None:
+
+        def revalidate_bindings(args, kwargs):
+            public = dict(zip(abi.public_args[: len(args)], args))
+            public.update(kwargs)
+            validator(public | overrides)
+
+    else:
+        revalidate_bindings = None
 
     def prepare(args, kwargs, *, public=None):
         if public is None:
@@ -1226,9 +1433,7 @@ def _runtime_wrapper(
                 owner_refs=_runtime_owner_refs(args, kwargs),
                 empty=True,
                 invoker=invoke,
-                rebind_validator=(
-                    revalidate_bindings if validate_bindings is not None else None
-                ),
+                rebind_validator=revalidate_bindings,
             )
 
         values, _keepalive = _bound_values(abi, bound_public, scalar_mode="value")
@@ -1277,9 +1482,7 @@ def _runtime_wrapper(
             empty=False,
             invocation_plan=invocation_plan,
             invoker=invoke,
-            rebind_validator=(
-                revalidate_bindings if validate_bindings is not None else None
-            ),
+            rebind_validator=revalidate_bindings,
         )
 
     def invoke(prepared, args, kwargs):
@@ -1354,6 +1557,7 @@ def _runtime_wrapper(
 
     launch._ninetoothed_prepare = prepare
     launch._ninetoothed_invoke_prepared = invoke
+    launch._ninetoothed_signature_template = _RuntimeSignatureTemplate.from_abi(abi)
 
     return launch
 

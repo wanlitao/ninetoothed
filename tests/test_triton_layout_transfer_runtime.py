@@ -8,7 +8,10 @@ import ninetoothed
 from ninetoothed import Tensor, block_size
 from ninetoothed.backends.materializers.triton import _aot_wrapper
 from ninetoothed.compiler import load_built_artifact
-from ninetoothed.compiler.layout_runtime import build_layout_transfer_validator
+from ninetoothed.compiler.layout_runtime import (
+    build_layout_transfer_overlap_validator,
+    build_layout_transfer_validator,
+)
 from ninetoothed.ir import LaunchABI, LaunchBinding
 from tests.utils import get_available_devices
 
@@ -144,6 +147,29 @@ def test_layout_transfer_runtime_contract_and_aot_wiring():
         empty_wrapped(torch.empty((0, 3)), torch.empty((0, 2)))
 
     assert not function.called
+
+
+def test_layout_transfer_overlap_validator_checks_only_storage_overlap():
+    abi = _abi()
+    metadata = _metadata()
+    validate = build_layout_transfer_overlap_validator(metadata, abi)
+    x = torch.empty((2, 3))
+    out = torch.empty((3, 2))
+
+    validate({"x": x, "out": out})
+    validate({"x": x, "out": torch.empty((2, 3))})
+
+    storage = torch.empty(7)
+    overlapping_x = storage[:6].view(2, 3)
+    overlapping_out = storage[1:7].view(3, 2)
+
+    with pytest.raises(ValueError, match="non-overlapping"):
+        validate({"x": overlapping_x, "out": overlapping_out})
+
+    with pytest.raises(ValueError, match="non-overlapping"):
+        validate({"x": x, "out": x})
+
+    assert build_layout_transfer_overlap_validator({}, abi) is None
 
 
 @pytest.mark.parametrize("device", get_available_devices())

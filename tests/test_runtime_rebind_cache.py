@@ -555,3 +555,139 @@ def test_tuned_runtime_rebind_does_not_cross_alias_selection(monkeypatch):
     assert handle._selected_tuning_candidate == {"id": "first"}
     assert kernel_b.launches == []
     assert kernel_a.launches[-1][0] == (aliased, aliased)
+
+def test_verified_runtime_signature_hit_runs_dynamic_validator_only(monkeypatch):
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(sys.modules[__name__], "_pair_test_kernel", kernel)
+    static_calls = []
+    dynamic_calls = []
+
+    def validate_static(public):
+        static_calls.append((public["value"], public["output"]))
+
+    def validate_dynamic(public):
+        dynamic_calls.append((public["value"], public["output"]))
+
+        if public["value"] is public["output"]:
+            raise ValueError("Dynamic overlap.")
+
+    abi = LaunchABI(
+        public_args=("value", "output"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value"),
+            LaunchBinding(name="output", kind="tensor", source="output"),
+        ),
+        outputs=("output",),
+    )
+    prepare = triton_materializer._triton_prepare_invocation(
+        _pair_generated_launch,
+        kernel,
+    )
+    wrapped = runtime._runtime_wrapper(
+        _pair_generated_launch,
+        abi,
+        specs=(),
+        prepare_invocation=prepare,
+        validate_bindings=validate_static,
+        validate_dynamic=validate_dynamic,
+    )
+    launch = runtime._verified_runtime_launch(wrapped)
+    first = (_FakeTensor((4,), data_ptr=1000), _FakeTensor((4,), data_ptr=2000))
+
+    assert launch(*first) is first[1]
+    assert len(static_calls) == 1
+    assert dynamic_calls == []
+
+    second = (_FakeTensor((4,), data_ptr=3000), _FakeTensor((4,), data_ptr=4000))
+
+    assert launch(*second) is second[1]
+    assert len(static_calls) == 1
+    assert dynamic_calls == [second]
+    assert kernel.launches[-1][0] == second
+
+    aliased = _FakeTensor((4,), data_ptr=5000)
+
+    with pytest.raises(ValueError, match="Dynamic overlap"):
+        launch(aliased, aliased)
+
+    assert len(static_calls) == 1
+    assert dynamic_calls[-1] == (aliased, aliased)
+
+    reshaped = (_FakeTensor((8,)), _FakeTensor((8,)))
+
+    assert launch(*reshaped) is reshaped[1]
+    assert len(static_calls) == 2
+    assert len(dynamic_calls) == 2
+    assert kernel.launches[-1][0] == reshaped
+
+
+def test_runtime_signature_template_matches_verified_contract_digest():
+    abi = LaunchABI(
+        public_args=("value", "scale"),
+        kernel_args=(
+            LaunchBinding(name="value", kind="tensor", source="value"),
+            LaunchBinding(name="scale", kind="constexpr", source="scale"),
+        ),
+        outputs=("value",),
+    )
+    template = runtime._RuntimeSignatureTemplate.from_abi(abi)
+    value = _FakeTensor((4,))
+    scale = _FakeScalarTensor(2)
+    positional = template.signature((value, scale), {})
+    keyword = template.signature((value,), {"scale": scale})
+
+    assert positional is not None
+    assert keyword is not None
+    assert positional != keyword
+    assert positional == template.signature(
+        (_FakeTensor((4,), data_ptr=42), _FakeScalarTensor(2)),
+        {},
+    )
+    assert positional != template.signature((value, _FakeScalarTensor(3)), {})
+    assert template.signature((value, scale, 1), {}) is None
+
+    guard = runtime._VerifiedRuntimeCall.from_call(abi, (value, scale), {})
+
+    assert guard.signature((value, scale), {}) == positional
+
+
+def test_tuned_runtime_signature_hit_skips_full_alias_signature(monkeypatch):
+    calls = []
+    original = triton_materializer._runtime_alias_signature
+
+    def counting_alias_signature(abi, public):
+        calls.append(public)
+
+        return original(abi, public)
+
+    monkeypatch.setattr(
+        triton_materializer,
+        "_runtime_alias_signature",
+        counting_alias_signature,
+    )
+    launch, tuner, handle, kernel_a, kernel_b = _tuned_direct_fixture(
+        monkeypatch,
+        selected_index=1,
+    )
+    first_value = _FakeTensor((4,), data_ptr=1000)
+    first_output = _FakeTensor((4,), data_ptr=2000)
+
+    assert launch(first_value, first_output) is first_output
+    assert len(calls) == 1
+    assert tuner.calls == 1
+    kernel_b.launches.clear()
+    second_value = _FakeTensor((4,), data_ptr=7000, storage_offset=2)
+    second_output = _FakeTensor((4,), data_ptr=9000, storage_offset=4)
+
+    assert launch(second_value, second_output) is second_output
+    assert len(calls) == 1
+    assert tuner.calls == 1
+    assert kernel_b.launches[-1][0] == (second_value, second_output)
+
+    aliased = _FakeTensor((4,), data_ptr=11000)
+
+    assert launch(aliased, aliased) is aliased
+    assert len(calls) == 2
+    assert tuner.calls == 1
+    assert handle._selected_tuning_candidate == {"id": "first"}
+    assert kernel_a.launches[-1][0] == (aliased, aliased)
