@@ -254,6 +254,102 @@ def _candidate_launch(
     )
 
 
+@dataclass(frozen=True)
+class ValueRef:
+    index: int
+
+    def resolve(self, values, _args, _kwargs):
+        return values[self.index]
+
+
+@dataclass(frozen=True)
+class CallRef:
+    kind: str
+    key: object
+
+    def resolve(self, _values, args, kwargs):
+        return args[self.key] if self.kind == "positional" else kwargs[self.key]
+
+
+@dataclass(frozen=True)
+class Literal:
+    value: object
+
+    def resolve(self, _values, _args, _kwargs):
+        return self.value
+
+
+@dataclass(frozen=True)
+class BoundCall:
+    function: object
+    args: tuple
+    kwargs: tuple
+
+    def invoke(self, values, args, kwargs):
+        self.function(
+            *(value.resolve(values, args, kwargs) for value in self.args),
+            **{
+                name: value.resolve(values, args, kwargs)
+                for name, value in self.kwargs
+            },
+        )
+
+
+@dataclass
+class InvocationPlan:
+    call: object
+    requires_values: bool
+    jit_kernel: object = None
+    grid: object = None
+    positional_slots: tuple = ()
+    keyword_slots: tuple = ()
+    fast_launcher: object = None
+    fast_launch_tried: bool = False
+
+    @property
+    def rebindable(self) -> bool:
+        return not self.requires_values
+
+    def __call__(self, values, args, kwargs):
+        if self.requires_values:
+            self.call.invoke(values, args, kwargs)
+
+            return None
+
+        launcher = self.fast_launcher
+
+        if launcher is not None and not launcher.hooks_active():
+            try:
+                launcher.invoke(args, kwargs)
+
+                return None
+            except Exception:  # noqa: BLE001
+                self.fast_launcher = None
+                self.fast_launch_tried = True
+
+        result = self.call(args, kwargs)
+
+        if self.fast_launcher is None and not self.fast_launch_tried:
+            self.fast_launch_tried = True
+
+            try:
+                from ninetoothed.backends.materializers._triton_fast_launch import (
+                    try_build_fast_launcher,
+                )
+
+                self.fast_launcher = try_build_fast_launcher(
+                    self.jit_kernel,
+                    self.grid,
+                    self.positional_slots,
+                    self.keyword_slots,
+                    result,
+                )
+            except Exception:  # noqa: BLE001
+                self.fast_launcher = None
+
+        return None
+
+
 def _triton_prepare_invocation(function, kernel):
     from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
 
@@ -278,57 +374,11 @@ def _triton_prepare_invocation(function, kernel):
     partial_args = getattr(function, "args", ())
     partial_keywords = getattr(function, "keywords", None) or {}
 
-    @dataclass(frozen=True)
-    class ValueRef:
-        index: int
+    def launch_slot(value):
+        if isinstance(value, CallRef):
+            return (value.kind, value.key)
 
-        def resolve(self, values, _args, _kwargs):
-            return values[self.index]
-
-    @dataclass(frozen=True)
-    class CallRef:
-        kind: str
-        key: object
-
-        def resolve(self, _values, args, kwargs):
-            return args[self.key] if self.kind == "positional" else kwargs[self.key]
-
-    @dataclass(frozen=True)
-    class Literal:
-        value: object
-
-        def resolve(self, _values, _args, _kwargs):
-            return self.value
-
-    @dataclass(frozen=True)
-    class BoundCall:
-        function: object
-        args: tuple
-        kwargs: tuple
-
-        def invoke(self, values, args, kwargs):
-            self.function(
-                *(value.resolve(values, args, kwargs) for value in self.args),
-                **{
-                    name: value.resolve(values, args, kwargs)
-                    for name, value in self.kwargs
-                },
-            )
-
-    @dataclass(frozen=True)
-    class InvocationPlan:
-        call: object
-        requires_values: bool
-
-        @property
-        def rebindable(self) -> bool:
-            return not self.requires_values
-
-        def __call__(self, values, args, kwargs):
-            if self.requires_values:
-                self.call.invoke(values, args, kwargs)
-            else:
-                self.call(args, kwargs)
+        return ("literal", value.value)
 
     def plan_value(value, values, static_values, call_sources):
         for index, candidate in enumerate(values):
@@ -370,7 +420,9 @@ def _triton_prepare_invocation(function, kernel):
         expressions.extend(expression(value) for value in args)
         expressions.extend(f"{name}={expression(value)}" for name, value in kwargs)
         source = (
-            "def invoke(_args, _kwargs):\n    _function(" + ", ".join(expressions) + ")"
+            "def invoke(_args, _kwargs):\n    return _function("
+            + ", ".join(expressions)
+            + ")"
         )
         exec(compile(source, "<ninetoothed-triton-invocation>", "exec"), namespace)
 
@@ -384,7 +436,7 @@ def _triton_prepare_invocation(function, kernel):
                 bound_kernel = kernel[grid]
 
                 def capture(*args, **kwargs):
-                    calls.append((bound_kernel, args, kwargs))
+                    calls.append((bound_kernel, args, kwargs, grid))
 
                 return capture
 
@@ -407,7 +459,7 @@ def _triton_prepare_invocation(function, kernel):
         if len(calls) != 1:
             return None
 
-        bound_kernel, args, kwargs = calls[0]
+        bound_kernel, args, kwargs, grid = calls[0]
         planned_args = tuple(
             plan_value(value, values, static_values, call_sources) for value in args
         )
@@ -438,8 +490,19 @@ def _triton_prepare_invocation(function, kernel):
             planned_call.args,
             planned_call.kwargs,
         )
+        positional_slots = tuple(launch_slot(value) for value in planned_args)
+        keyword_slots = tuple(
+            (name, launch_slot(value)) for name, value in planned_kwargs
+        )
 
-        return InvocationPlan(direct_call, False)
+        return InvocationPlan(
+            direct_call,
+            False,
+            jit_kernel=kernel,
+            grid=grid,
+            positional_slots=positional_slots,
+            keyword_slots=keyword_slots,
+        )
 
     return prepare
 
